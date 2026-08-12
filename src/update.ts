@@ -791,8 +791,10 @@ export async function updateProjectSkills(
     console.log(`${TEXT}Updating for: ${targetParts.join(', ')}${RESET}`);
   }
 
-  console.log(`${TEXT}Refreshing ${updatable.length + wellKnownCount} skill(s)…${RESET}`);
+  console.log(`${TEXT}Checking ${updatable.length + wellKnownCount} skill(s)…${RESET}`);
   console.log();
+
+  let upToDateCount = 0;
 
   const { successCount: wkSuccessCount, failCount: wkFailCount } = await processWellKnownUpdates(
     wellKnownGroups,
@@ -833,6 +835,7 @@ export async function updateProjectSkills(
 
     let tempDir: string | null = null;
     let deletedSkills: string[] = [];
+    let skillsToUpdate = skillsForSource;
 
     if (cloneSource === null) {
       failCount += skillsForSource.length;
@@ -846,10 +849,12 @@ export async function updateProjectSkills(
       tempDir = await cloneRepo(cloneSource, ref);
       const discovered = await discoverSkills(tempDir, undefined, { fullDepth: true });
 
-      const discoveredPaths = discovered.map((s) => {
-        const relPath = relative(tempDir!, s.path);
-        return join(relPath, 'SKILL.md').split(sep).join('/');
-      });
+      const discoveredByPath = new Map<string, string>();
+      for (const discoveredSkill of discovered) {
+        const relPath = relative(tempDir!, discoveredSkill.path);
+        discoveredByPath.set(join(relPath, 'SKILL.md').split(sep).join('/'), discoveredSkill.path);
+      }
+      const discoveredPaths = Array.from(discoveredByPath.keys());
 
       deletedSkills = await checkAndPromptForDeletions(
         source,
@@ -859,7 +864,30 @@ export async function updateProjectSkills(
         options,
         discoveredPaths
       );
+
+      // The deletion-check clone already holds upstream content, so the same
+      // pass can answer "did this skill actually change?" without extra network
+      // work. computedHash is a SHA-256 over the source folder, recorded by
+      // `add`, so it compares directly against the freshly cloned folder.
+      const deletedSkillSet = new Set(deletedSkills);
+      skillsToUpdate = [];
+      for (const skill of skillsForSource) {
+        if (deletedSkillSet.has(skill.name)) continue;
+
+        const discoveredPath = discoveredByPath.get(skill.entry.skillPath!);
+        if (!discoveredPath) continue;
+
+        const latestHash = await computeSkillFolderHash(discoveredPath);
+        if (latestHash !== skill.entry.computedHash) {
+          skillsToUpdate.push(skill);
+        } else {
+          upToDateCount++;
+        }
+      }
     } catch (error) {
+      // Preserve the existing conservative behavior when the source cannot be
+      // checked completely: reinstall every non-deleted skill from this source.
+      skillsToUpdate = skillsForSource;
       console.log(`${DIM}✗ Failed to check for deleted skills from ${source}${RESET}`);
     } finally {
       if (tempDir) {
@@ -867,7 +895,7 @@ export async function updateProjectSkills(
       }
     }
 
-    const remainingSkills = skillsForSource.filter((s) => !deletedSkills.includes(s.name));
+    const remainingSkills = skillsToUpdate.filter((s) => !deletedSkills.includes(s.name));
 
     for (const skill of remainingSkills) {
       const safeName = sanitizeMetadata(skill.name);
@@ -920,6 +948,12 @@ export async function updateProjectSkills(
         console.log(`  ${DIM}✗ Failed to update ${safeName}${RESET}`);
       }
     }
+  }
+
+  if (upToDateCount > 0 && successCount === 0 && failCount === 0) {
+    console.log(`${TEXT}✓ All project skills are up to date${RESET}`);
+  } else if (upToDateCount > 0) {
+    console.log(`${DIM}${upToDateCount} project skill(s) already up to date${RESET}`);
   }
 
   printLegacyProjectSkills(legacy);
